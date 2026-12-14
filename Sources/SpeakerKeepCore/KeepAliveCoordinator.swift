@@ -129,6 +129,16 @@ public final class KeepAliveCoordinator {
 
         appendLog("SpeakerKeep 시작됨", kind: .system)
         evaluateState()
+        playStartupTone()
+    }
+
+    /// 앱이 켜지기 전에 스피커가 얼마나 오래 무음이었는지 알 수 없으므로,
+    /// 시작하자마자 유지음을 한 번 내서 스피커의 대기 타이머를 확실히 초기화한다.
+    /// 다른 앱이 이미 소리를 내고 있으면 스피커에 신호가 가고 있으므로 건너뛴다.
+    public func playStartupTone() {
+        guard settings.isEnabled, !isPlayingKeepAlive else { return }
+        guard case .countingDown = status, let target = resolvedTargetDevice else { return }
+        triggerKeepAlivePlayback(on: target, reason: .startup)
     }
 
     public func stopMonitoring() {
@@ -193,7 +203,7 @@ public final class KeepAliveCoordinator {
             appendLog("테스트 재생 실패: 연결된 대상 출력 장치가 없습니다.", kind: .error)
             return
         }
-        triggerKeepAlivePlayback(on: target, isManualTest: true)
+        triggerKeepAlivePlayback(on: target, reason: .manualTest)
     }
 
     public func clearLogs() {
@@ -307,7 +317,7 @@ public final class KeepAliveCoordinator {
         let remaining = max(0, interval - elapsed)
 
         if remaining <= 0 {
-            triggerKeepAlivePlayback(on: target, isManualTest: false)
+            triggerKeepAlivePlayback(on: target, reason: .scheduled)
         } else {
             status = .countingDown(remainingSeconds: remaining, totalSeconds: interval)
         }
@@ -322,7 +332,21 @@ public final class KeepAliveCoordinator {
         return defaultDevice ?? availableDevices.first
     }
 
-    private func triggerKeepAlivePlayback(on device: AudioDeviceInfo, isManualTest: Bool) {
+    private enum PlaybackReason {
+        case scheduled
+        case manualTest
+        case startup
+
+        var logPrefix: String {
+            switch self {
+            case .scheduled: return "유지음 출력 완료"
+            case .manualTest: return "테스트 유지음 재생"
+            case .startup: return "시작 유지음 출력 완료"
+            }
+        }
+    }
+
+    private func triggerKeepAlivePlayback(on device: AudioDeviceInfo, reason: PlaybackReason) {
         guard !isPlayingKeepAlive else { return }
         isPlayingKeepAlive = true
         status = .playingKeepAlive
@@ -350,7 +374,7 @@ public final class KeepAliveCoordinator {
                     self.totalPlayedCount += 1
                     self.silenceStartDate = self.nowProvider()
                     self.wasOtherAudioPlaying = false
-                    let prefix = isManualTest ? "테스트 유지음 재생" : "유지음 출력 완료"
+                    let prefix = reason.logPrefix
                     let freqText: String
                     if waveform == .customFrequency {
                         freqText = "\(Int(customFreq)) Hz"

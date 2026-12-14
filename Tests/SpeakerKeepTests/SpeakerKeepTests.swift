@@ -309,4 +309,55 @@ struct SpeakerKeepTests {
         coordinator.evaluateState()
         #expect(coordinator.logs.first?.message.hasPrefix("대상 장치 다시 연결됨: EDIFIER M90") == true)
     }
+
+    @MainActor
+    @Test("Startup tone plays once when target is silent, and is skipped while other audio plays")
+    func testStartupTone() async throws {
+        let suiteName = "SpeakerKeepTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let clock = ClockBox(Date(timeIntervalSince1970: 5_000_000))
+        let edifier = AudioDeviceInfo(id: 3, uid: "edifier-m90-uid", name: "EDIFIER M90", sampleRate: 48_000)
+        let monitor = MockAudioMonitor()
+        monitor.devices = [edifier]
+        monitor.defaultDevice = edifier
+        monitor.activeAppsByDeviceID[edifier.id] = ["Spotify"]
+
+        let player = MockTonePlayer()
+        let coordinator = KeepAliveCoordinator(
+            audioMonitor: monitor,
+            tonePlayer: player,
+            userDefaults: defaults,
+            nowProvider: { clock.now },
+            logFileURL: nil,
+            autoStart: false
+        )
+        coordinator.settings.intervalSeconds = 600
+
+        // 다른 앱이 재생 중이면 시작 유지음을 내지 않는다
+        coordinator.playStartupTone()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(player.calls.isEmpty)
+
+        // 무음이면 한 번 내고, 카운트다운을 처음부터 센다
+        monitor.activeAppsByDeviceID[edifier.id] = []
+        coordinator.tick()
+        coordinator.playStartupTone()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(player.calls.count == 1)
+        #expect(player.calls.first?.deviceID == 3)
+        #expect(coordinator.logs.first?.message.hasPrefix("시작 유지음 출력 완료") == true)
+        #expect(coordinator.status == .countingDown(remainingSeconds: 600, totalSeconds: 600))
+
+        // 장치가 없으면 내지 않는다
+        monitor.devices = []
+        monitor.defaultDevice = nil
+        coordinator.refreshDevices()
+        coordinator.evaluateState()
+        #expect(coordinator.status == .deviceUnavailable(deviceName: "선택된 오디오 장치"))
+        coordinator.playStartupTone()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(player.calls.count == 1)
+    }
 }
