@@ -6,6 +6,11 @@ private final class MockAudioMonitor: AudioMonitorProviding {
     var devices: [AudioDeviceInfo] = []
     var defaultDevice: AudioDeviceInfo?
     var activeAppsByDeviceID: [UInt32: [String]] = [:]
+    var silentAppsByDeviceID: [UInt32: [String]] = [:]
+
+    func silentStreamApps(on deviceID: UInt32, excludingPID: pid_t) -> [String] {
+        silentAppsByDeviceID[deviceID] ?? []
+    }
 
     func listOutputDevices() -> [AudioDeviceInfo] {
         devices
@@ -130,8 +135,10 @@ struct SpeakerKeepTests {
             tonePlayer: player,
             userDefaults: defaults,
             nowProvider: { clock.now },
+            logFileURL: nil,
             autoStart: false
         )
+        coordinator.settings.intervalSeconds = 890
 
         // 1. Other app is playing: stays in otherAudioPlaying even after 20 minutes
         #expect(coordinator.status == .otherAudioPlaying(appNames: ["Google Chrome"]))
@@ -195,6 +202,7 @@ struct SpeakerKeepTests {
             tonePlayer: player,
             userDefaults: defaults,
             nowProvider: { clock.now },
+            logFileURL: nil,
             autoStart: false
         )
 
@@ -217,5 +225,88 @@ struct SpeakerKeepTests {
         coordinator.refreshDevices()
         coordinator.evaluateState()
         #expect(coordinator.status == .deviceUnavailable(deviceName: "EDIFIER M90"))
+    }
+
+    @MainActor
+    @Test("Silent stream (device not running) does not reset countdown and is logged")
+    func testSilentStreamDoesNotReset() async throws {
+        let suiteName = "SpeakerKeepTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let clock = ClockBox(Date(timeIntervalSince1970: 3_000_000))
+        let edifier = AudioDeviceInfo(id: 5, uid: "edifier-m90-uid", name: "EDIFIER M90", sampleRate: 48_000)
+        let monitor = MockAudioMonitor()
+        monitor.devices = [edifier]
+        monitor.defaultDevice = edifier
+
+        let player = MockTonePlayer()
+        let coordinator = KeepAliveCoordinator(
+            audioMonitor: monitor,
+            tonePlayer: player,
+            userDefaults: defaults,
+            nowProvider: { clock.now },
+            logFileURL: nil,
+            autoStart: false
+        )
+        coordinator.settings.intervalSeconds = 600
+        #expect(coordinator.status == .countingDown(remainingSeconds: 600, totalSeconds: 600))
+
+        // 10분 중 7분 지났을 때 크롬이 음소거 영상으로 스트림만 연다
+        clock.advance(by: 420)
+        monitor.silentAppsByDeviceID[edifier.id] = ["Google Chrome"]
+        coordinator.tick()
+        #expect(coordinator.status == .countingDown(remainingSeconds: 180, totalSeconds: 600))
+        #expect(coordinator.logs.contains { $0.message.hasPrefix("무음 스트림 무시 (Google Chrome)") })
+        #expect(!coordinator.logs.contains { $0.kind == .audioDetected })
+
+        monitor.silentAppsByDeviceID[edifier.id] = []
+        clock.advance(by: 180)
+        coordinator.tick()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(player.calls.count == 1)
+    }
+
+    @MainActor
+    @Test("Device disconnect and reconnect are logged with time since last sound")
+    func testDeviceUnavailableIsLogged() async throws {
+        let suiteName = "SpeakerKeepTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let clock = ClockBox(Date(timeIntervalSince1970: 4_000_000))
+        let edifier = AudioDeviceInfo(id: 9, uid: "edifier-m90-uid", name: "EDIFIER M90", sampleRate: 48_000)
+        let monitor = MockAudioMonitor()
+        monitor.devices = [edifier]
+        monitor.defaultDevice = edifier
+        monitor.activeAppsByDeviceID[edifier.id] = ["Google Chrome"]
+
+        let coordinator = KeepAliveCoordinator(
+            audioMonitor: monitor,
+            tonePlayer: MockTonePlayer(),
+            userDefaults: defaults,
+            nowProvider: { clock.now },
+            logFileURL: nil,
+            autoStart: false
+        )
+        coordinator.selectDevice(uid: edifier.uid)
+
+        monitor.activeAppsByDeviceID[edifier.id] = []
+        coordinator.tick()
+        clock.advance(by: 900)
+        monitor.devices = []
+        coordinator.refreshDevices()
+        coordinator.evaluateState()
+        coordinator.evaluateState()
+
+        let disconnectLogs = coordinator.logs.filter { $0.message.hasPrefix("대상 장치 연결 끊김: EDIFIER M90") }
+        #expect(disconnectLogs.count == 1)
+        #expect(disconnectLogs.first?.message.contains("마지막 소리 이후 15분") == true)
+
+        let reconnected = AudioDeviceInfo(id: 19, uid: "edifier-m90-uid", name: "EDIFIER M90", sampleRate: 48_000)
+        monitor.devices = [reconnected]
+        coordinator.refreshDevices()
+        coordinator.evaluateState()
+        #expect(coordinator.logs.first?.message.hasPrefix("대상 장치 다시 연결됨: EDIFIER M90") == true)
     }
 }

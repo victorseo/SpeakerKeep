@@ -6,8 +6,14 @@ public protocol AudioMonitorProviding: AnyObject {
     func listOutputDevices() -> [AudioDeviceInfo]
     func defaultOutputDevice() -> AudioDeviceInfo?
     func activeOutputApps(on deviceID: UInt32, excludingPID: pid_t) -> [String]
+    /// 출력 스트림은 열었지만 대상 장치가 실제로 동작하지 않는(스피커에 신호가 가지 않는) 앱 목록
+    func silentStreamApps(on deviceID: UInt32, excludingPID: pid_t) -> [String]
     func startObservingChanges(_ onChange: @escaping @Sendable () -> Void)
     func stopObservingChanges()
+}
+
+public extension AudioMonitorProviding {
+    func silentStreamApps(on deviceID: UInt32, excludingPID: pid_t) -> [String] { [] }
 }
 
 public final class CoreAudioMonitor: AudioMonitorProviding {
@@ -92,12 +98,31 @@ public final class CoreAudioMonitor: AudioMonitorProviding {
         return AudioDeviceInfo(id: deviceID, uid: uid, name: name, sampleRate: sampleRate)
     }
 
+    /// 대상 장치가 실제로 동작 중일 때만 재생으로 본다.
+    /// 크롬은 음소거 영상, 미리보기, 웹 오디오 때문에 소리 없이도 출력 스트림을 열어 두는데
+    /// (kAudioProcessPropertyIsRunningOutput = 1), 이때 장치 IO 는 돌지 않아 스피커에는 신호가 가지 않는다.
+    /// 이런 스트림을 재생으로 보면 타이머가 리셋되어 스피커가 먼저 대기로 들어간다.
     public func activeOutputApps(on deviceID: UInt32, excludingPID: pid_t) -> [String] {
+        guard isDeviceRunningSomewhere(deviceID: deviceID) else {
+            return []
+        }
+        let apps = streamApps(on: deviceID, excludingPID: excludingPID)
+        // 프로세스 목록에 안 잡히는 시스템 데몬, AirPlay, 헬퍼가 장치를 돌리는 경우
+        return apps.isEmpty ? ["시스템 또는 다른 앱 오디오"] : apps
+    }
+
+    public func silentStreamApps(on deviceID: UInt32, excludingPID: pid_t) -> [String] {
+        guard !isDeviceRunningSomewhere(deviceID: deviceID) else {
+            return []
+        }
+        return streamApps(on: deviceID, excludingPID: excludingPID)
+    }
+
+    private func streamApps(on deviceID: UInt32, excludingPID: pid_t) -> [String] {
         var apps: [String] = []
         var seen = Set<String>()
 
-        let processIDs = listProcessObjects()
-        for processObjectID in processIDs {
+        for processObjectID in listProcessObjects() {
             guard let pid = pidProperty(objectID: processObjectID), pid != excludingPID else {
                 continue
             }
@@ -115,13 +140,6 @@ public final class CoreAudioMonitor: AudioMonitorProviding {
                 apps.append(friendlyName)
             }
         }
-
-        // Fallback: if process list didn't catch a system daemon / AirPlay / helper,
-        // verify kAudioDevicePropertyDeviceIsRunningSomewhere on the target device.
-        if apps.isEmpty && isDeviceRunningSomewhere(deviceID: deviceID) {
-            apps.append("시스템 또는 다른 앱 오디오")
-        }
-
         return apps
     }
 

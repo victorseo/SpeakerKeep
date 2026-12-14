@@ -330,8 +330,7 @@ struct MenuBarPopoverView: View {
                 presetButton(title: "1분", seconds: 60)
                 presetButton(title: "5분", seconds: 300)
                 presetButton(title: "10분", seconds: 600)
-                presetButton(title: "14분", seconds: 840)
-                presetButton(title: "14분 50초", seconds: 890)
+                presetButton(title: "12분", seconds: 720)
             }
         }
         .padding(12)

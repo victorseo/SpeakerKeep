@@ -51,7 +51,7 @@ public enum KeepAliveWaveform: String, CaseIterable, Identifiable, Codable, Send
 
 public struct KeepAliveSettings: Codable, Equatable, Sendable {
     public var isEnabled: Bool = true
-    public var intervalSeconds: Int = 890 // 14분 50초
+    public var intervalSeconds: Int = 600 // 10분 (스피커 15분 대기 기준 5분 여유)
     public var waveform: KeepAliveWaveform = .ultrasonic20kHz
     public var customFrequencyHz: Double = 20000
     public var durationSeconds: Double = 2.0
@@ -62,7 +62,7 @@ public struct KeepAliveSettings: Codable, Equatable, Sendable {
 
     public init(
         isEnabled: Bool = true,
-        intervalSeconds: Int = 890,
+        intervalSeconds: Int = 600,
         waveform: KeepAliveWaveform = .ultrasonic20kHz,
         customFrequencyHz: Double = 20000,
         durationSeconds: Double = 2.0,

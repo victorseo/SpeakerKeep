@@ -50,6 +50,24 @@ public final class KeepAliveCoordinator {
     private var isPlayingKeepAlive = false
     private var wasOtherAudioPlaying = false
     private var lastObservedDeviceID: UInt32?
+    /// 스피커에 마지막으로 실제 신호가 간 시각(다른 앱 재생 중이거나 유지음 출력 완료)
+    private var lastAudibleDate: Date?
+    private var isDeviceUnavailable = false
+    private var silentStreamAppsLogged: [String] = []
+    private var lastTickDate: Date?
+    private let logFileURL: URL?
+    private let logDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "ko_KR")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+
+    public static let defaultLogFileURL: URL = FileManager.default
+        .homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/SpeakerKeep/activity.log")
+    private static let maxLogFileBytes = 1_000_000
+    private static let tickGapWarningSeconds: TimeInterval = 10
 
     private static let settingsKey = "SpeakerKeep.settings.v1"
     private static let maxLogCount = 50
@@ -60,8 +78,10 @@ public final class KeepAliveCoordinator {
         userDefaults: UserDefaults = .standard,
         nowProvider: @escaping () -> Date = { Date() },
         currentPID: pid_t = ProcessInfo.processInfo.processIdentifier,
+        logFileURL: URL? = KeepAliveCoordinator.defaultLogFileURL,
         autoStart: Bool = true
     ) {
+        self.logFileURL = logFileURL
         self.audioMonitor = audioMonitor
         self.tonePlayer = tonePlayer
         self.userDefaults = userDefaults
@@ -150,6 +170,15 @@ public final class KeepAliveCoordinator {
     }
 
     public func tick() {
+        let now = nowProvider()
+        // 앱이 멈췄거나(App Nap, 메인 스레드 지연) 시스템이 잠들었던 흔적을 남긴다
+        if let last = lastTickDate, now.timeIntervalSince(last) > Self.tickGapWarningSeconds {
+            appendLog(
+                "타이머 지연 감지 — \(Int(now.timeIntervalSince(last)))초 동안 점검이 멈춰 있었습니다",
+                kind: .error
+            )
+        }
+        lastTickDate = now
         evaluateState()
     }
 
@@ -210,10 +239,26 @@ public final class KeepAliveCoordinator {
         resolvedTargetDevice = resolveTargetDevice()
         guard let target = resolvedTargetDevice else {
             let missingName = settings.selectedDeviceLastKnownName ?? "선택된 오디오 장치"
+            if !isDeviceUnavailable {
+                isDeviceUnavailable = true
+                var message = "대상 장치 연결 끊김: \(missingName)"
+                if let lastAudibleDate {
+                    let gap = Int(now.timeIntervalSince(lastAudibleDate))
+                    message += " — 마지막 소리 이후 \(TimeFormatting.formatIntervalKorean(gap)) (스피커 대기 진입 추정)"
+                }
+                appendLog(message, kind: .error)
+            }
             silenceStartDate = nil
             wasOtherAudioPlaying = false
             status = .deviceUnavailable(deviceName: missingName)
             return
+        }
+
+        if isDeviceUnavailable {
+            isDeviceUnavailable = false
+            appendLog("대상 장치 다시 연결됨: \(target.name) — 카운트다운 처음부터", kind: .system)
+        } else if let previousID = lastObservedDeviceID, previousID != target.id {
+            appendLog("대상 장치 바뀜: \(target.name) — 카운트다운 처음부터", kind: .system)
         }
 
         if lastObservedDeviceID != target.id {
@@ -223,7 +268,19 @@ public final class KeepAliveCoordinator {
         }
 
         let activeApps = audioMonitor.activeOutputApps(on: target.id, excludingPID: currentPID)
+        if activeApps.isEmpty {
+            // 출력 스트림만 열고 장치는 돌리지 않는 앱(음소거 영상 등)은 재생으로 보지 않는다
+            let silentApps = audioMonitor.silentStreamApps(on: target.id, excludingPID: currentPID)
+            if !silentApps.isEmpty && silentApps != silentStreamAppsLogged {
+                appendLog(
+                    "무음 스트림 무시 (\(silentApps.joined(separator: ", "))) — 장치 미동작, 타이머 유지",
+                    kind: .system
+                )
+            }
+            silentStreamAppsLogged = silentApps
+        }
         if !activeApps.isEmpty {
+            lastAudibleDate = now
             if !wasOtherAudioPlaying {
                 appendLog("재생 감지 (\(activeApps.joined(separator: ", "))) — 타이머 리셋", kind: .audioDetected)
             }
@@ -236,6 +293,7 @@ public final class KeepAliveCoordinator {
         if wasOtherAudioPlaying {
             wasOtherAudioPlaying = false
             silenceStartDate = now
+            lastAudibleDate = now
             appendLog(
                 "음성 출력 중단 — \(TimeFormatting.formatIntervalKorean(settings.clampedIntervalSeconds)) 카운트다운 시작",
                 kind: .silenceStarted
@@ -288,6 +346,7 @@ public final class KeepAliveCoordinator {
                 await MainActor.run {
                     self.isPlayingKeepAlive = false
                     self.lastPlayedDate = self.nowProvider()
+                    self.lastAudibleDate = self.nowProvider()
                     self.totalPlayedCount += 1
                     self.silenceStartDate = self.nowProvider()
                     self.wasOtherAudioPlaying = false
@@ -353,6 +412,33 @@ public final class KeepAliveCoordinator {
         logs.insert(entry, at: 0)
         if logs.count > Self.maxLogCount {
             logs.removeLast(logs.count - Self.maxLogCount)
+        }
+        writeLogToFile(entry)
+    }
+
+    /// 화면 로그는 메모리에 50건만 남고 앱을 다시 켜면 사라지므로 파일에도 남긴다
+    private func writeLogToFile(_ entry: ActivityLogEntry) {
+        guard let logFileURL else { return }
+        let line = "\(logDateFormatter.string(from: entry.date)) [\(entry.kind.rawValue)] \(entry.message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: logFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let attrs = try? fm.attributesOfItem(atPath: logFileURL.path),
+               let size = attrs[.size] as? Int, size > Self.maxLogFileBytes {
+                let rotated = logFileURL.appendingPathExtension("1")
+                try? fm.removeItem(at: rotated)
+                try? fm.moveItem(at: logFileURL, to: rotated)
+            }
+            if !fm.fileExists(atPath: logFileURL.path) {
+                fm.createFile(atPath: logFileURL.path, contents: nil)
+            }
+            let handle = try FileHandle(forWritingTo: logFileURL)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: data)
+        } catch {
+            // 파일 기록 실패는 화면 로그에 영향을 주지 않는다
         }
     }
 
