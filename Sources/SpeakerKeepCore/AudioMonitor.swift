@@ -330,6 +330,9 @@ public final class CoreAudioMonitor: AudioMonitorProviding {
 
         if let bundleID = stringProperty(objectID: processObjectID, selector: kAudioProcessPropertyBundleID),
            !bundleID.isEmpty {
+            if let owner = Self.owningAppName(forHelperBundleID: bundleID) {
+                return owner
+            }
             let lower = bundleID.lowercased()
             if lower.contains("webkit") { return "Safari / WebKit" }
             if lower.contains("chrome") { return "Google Chrome" }
@@ -339,12 +342,25 @@ public final class CoreAudioMonitor: AudioMonitorProviding {
             if lower.contains("arc") { return "Arc" }
             if lower.contains("spotify") { return "Spotify" }
             if lower.contains("music") { return "Apple Music" }
-            if let last = bundleID.split(separator: ".").last {
-                return String(last)
-            }
+            // 'helper' 처럼 마지막 조각만 남기면 어떤 앱인지 알 수 없으므로 전체 번들 ID 를 남긴다
             return bundleID
         }
 
         return "앱 (PID \(pid))"
+    }
+
+    /// Electron, Chromium 앱의 helper 프로세스(com.tinyspeck.slackmacgap.helper 등)는
+    /// 독립 앱으로 잡히지 않는다. 번들 ID 끝 조각을 하나씩 떼어 가며 실행 중인 본 앱을 찾는다.
+    static func owningAppName(forHelperBundleID bundleID: String) -> String? {
+        var parts = bundleID.split(separator: ".").map(String.init)
+        while parts.count > 2 {
+            parts.removeLast()
+            let candidate = parts.joined(separator: ".")
+            if let app = NSRunningApplication.runningApplications(withBundleIdentifier: candidate).first,
+               let name = app.localizedName, !name.isEmpty {
+                return name
+            }
+        }
+        return nil
     }
 }

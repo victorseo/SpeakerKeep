@@ -115,8 +115,8 @@ struct SpeakerKeepTests {
     }
 
     @MainActor
-    @Test("State machine waits while other audio plays, resets mid-countdown, and plays after silence duration")
-    func testCoordinatorTimingAndReset() async throws {
+    @Test("Other app playback is logged but never resets the countdown; tone plays on schedule")
+    func testCoordinatorTimingIgnoresOtherAudio() async throws {
         let suiteName = "SpeakerKeepTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -127,7 +127,6 @@ struct SpeakerKeepTests {
         let monitor = MockAudioMonitor()
         monitor.devices = [edifier]
         monitor.defaultDevice = edifier
-        monitor.activeAppsByDeviceID[edifier.id] = ["Google Chrome"]
 
         let player = MockTonePlayer()
         let coordinator = KeepAliveCoordinator(
@@ -138,38 +137,28 @@ struct SpeakerKeepTests {
             logFileURL: nil,
             autoStart: false
         )
-        coordinator.settings.intervalSeconds = 890
+        coordinator.settings.intervalSeconds = 600
+        #expect(coordinator.status == .countingDown(remainingSeconds: 600, totalSeconds: 600))
 
-        // 1. Other app is playing: stays in otherAudioPlaying even after 20 minutes
-        #expect(coordinator.status == .otherAudioPlaying(appNames: ["Google Chrome"]))
-        clock.advance(by: 1200)
+        // 1. 7분 뒤 helper 가 장치를 돌리지만(무음일 수 있음) 타이머는 그대로 간다
+        clock.advance(by: 420)
+        monitor.activeAppsByDeviceID[edifier.id] = ["helper"]
         coordinator.tick()
-        #expect(coordinator.status == .otherAudioPlaying(appNames: ["Google Chrome"]))
-        #expect(player.calls.isEmpty)
+        #expect(coordinator.status == .countingDown(remainingSeconds: 180, totalSeconds: 600))
+        #expect(coordinator.logs.first?.kind == .audioDetected)
+        #expect(coordinator.logs.first?.message.contains("타이머 유지, 다음 유지음까지 3분") == true)
 
-        // 2. Other app stops playing: starts counting down 890 seconds
+        // 2. 재생이 끝나도 카운트다운은 처음부터 다시 세지 않는다
+        clock.advance(by: 30)
         monitor.activeAppsByDeviceID[edifier.id] = []
         coordinator.tick()
-        #expect(coordinator.status == .countingDown(remainingSeconds: 890, totalSeconds: 890))
+        #expect(coordinator.status == .countingDown(remainingSeconds: 150, totalSeconds: 600))
+        #expect(coordinator.logs.first?.message.hasPrefix("재생 끝남 — 다음 유지음까지 2분 30초") == true)
 
-        // 3. Advance 500s -> 390s remaining
-        clock.advance(by: 500)
+        // 3. 다른 앱이 계속 재생 중이어도 10분이 되면 유지음을 낸다
+        monitor.activeAppsByDeviceID[edifier.id] = ["Google Chrome"]
         coordinator.tick()
-        #expect(coordinator.status == .countingDown(remainingSeconds: 390, totalSeconds: 890))
-
-        // 4. Another app plays mid-countdown -> resets timer!
-        monitor.activeAppsByDeviceID[edifier.id] = ["Spotify"]
-        coordinator.tick()
-        #expect(coordinator.status == .otherAudioPlaying(appNames: ["Spotify"]))
-
-        // 5. Spotify stops -> full 890s starts fresh
-        clock.advance(by: 10)
-        monitor.activeAppsByDeviceID[edifier.id] = []
-        coordinator.tick()
-        #expect(coordinator.status == .countingDown(remainingSeconds: 890, totalSeconds: 890))
-
-        // 6. Advance 890s -> triggers keep-alive playback on EDIFIER M90
-        clock.advance(by: 890)
+        clock.advance(by: 150)
         coordinator.tick()
         try await Task.sleep(nanoseconds: 50_000_000)
 
@@ -178,6 +167,8 @@ struct SpeakerKeepTests {
         #expect(call.deviceID == 42)
         #expect(call.waveform == .ultrasonic20kHz)
         #expect(call.durationSeconds == 2.0)
+        #expect(coordinator.status == .countingDown(remainingSeconds: 600, totalSeconds: 600))
+        #expect(!coordinator.logs.contains { $0.message.contains("타이머 리셋") })
     }
 
     @MainActor
@@ -268,7 +259,7 @@ struct SpeakerKeepTests {
     }
 
     @MainActor
-    @Test("Device disconnect and reconnect are logged with time since last sound")
+    @Test("Device disconnect and reconnect are logged with time since last keep-alive tone")
     func testDeviceUnavailableIsLogged() async throws {
         let suiteName = "SpeakerKeepTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -292,7 +283,8 @@ struct SpeakerKeepTests {
         coordinator.selectDevice(uid: edifier.uid)
 
         monitor.activeAppsByDeviceID[edifier.id] = []
-        coordinator.tick()
+        coordinator.playTestNow()
+        try await Task.sleep(nanoseconds: 50_000_000)
         clock.advance(by: 900)
         monitor.devices = []
         coordinator.refreshDevices()
@@ -301,7 +293,7 @@ struct SpeakerKeepTests {
 
         let disconnectLogs = coordinator.logs.filter { $0.message.hasPrefix("대상 장치 연결 끊김: EDIFIER M90") }
         #expect(disconnectLogs.count == 1)
-        #expect(disconnectLogs.first?.message.contains("마지막 소리 이후 15분") == true)
+        #expect(disconnectLogs.first?.message.contains("마지막 유지음 이후 15분") == true)
 
         let reconnected = AudioDeviceInfo(id: 19, uid: "edifier-m90-uid", name: "EDIFIER M90", sampleRate: 48_000)
         monitor.devices = [reconnected]
@@ -310,8 +302,14 @@ struct SpeakerKeepTests {
         #expect(coordinator.logs.first?.message.hasPrefix("대상 장치 다시 연결됨: EDIFIER M90") == true)
     }
 
+    @Test("Helper bundle IDs resolve to the running owner app; unknown ones resolve to nil")
+    func testHelperOwnerName() {
+        #expect(CoreAudioMonitor.owningAppName(forHelperBundleID: "com.apple.finder.helper") == "Finder")
+        #expect(CoreAudioMonitor.owningAppName(forHelperBundleID: "com.example.nonexistent.helper") == nil)
+    }
+
     @MainActor
-    @Test("Startup tone plays once when target is silent, and is skipped while other audio plays")
+    @Test("Startup tone plays even while another app plays, and not without a device")
     func testStartupTone() async throws {
         let suiteName = "SpeakerKeepTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -335,14 +333,7 @@ struct SpeakerKeepTests {
         )
         coordinator.settings.intervalSeconds = 600
 
-        // 다른 앱이 재생 중이면 시작 유지음을 내지 않는다
-        coordinator.playStartupTone()
-        try await Task.sleep(nanoseconds: 50_000_000)
-        #expect(player.calls.isEmpty)
-
-        // 무음이면 한 번 내고, 카운트다운을 처음부터 센다
-        monitor.activeAppsByDeviceID[edifier.id] = []
-        coordinator.tick()
+        // 다른 앱 재생이 실제 소리인지 알 수 없으므로 재생 중이어도 한 번 내고, 카운트다운을 처음부터 센다
         coordinator.playStartupTone()
         try await Task.sleep(nanoseconds: 50_000_000)
         #expect(player.calls.count == 1)

@@ -50,7 +50,7 @@ public final class KeepAliveCoordinator {
     private var isPlayingKeepAlive = false
     private var wasOtherAudioPlaying = false
     private var lastObservedDeviceID: UInt32?
-    /// 스피커에 마지막으로 실제 신호가 간 시각(다른 앱 재생 중이거나 유지음 출력 완료)
+    /// 마지막 유지음 출력 완료 시각. 다른 앱 재생은 실제 소리인지 알 수 없어 넣지 않는다
     private var lastAudibleDate: Date?
     private var isDeviceUnavailable = false
     private var silentStreamAppsLogged: [String] = []
@@ -118,12 +118,12 @@ public final class KeepAliveCoordinator {
         }
 
         timer?.invalidate()
-        let newTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        let newTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.tick()
             }
         }
-        newTimer.tolerance = 0.1
+        newTimer.tolerance = 0.3
         RunLoop.main.add(newTimer, forMode: .common)
         timer = newTimer
 
@@ -134,7 +134,6 @@ public final class KeepAliveCoordinator {
 
     /// 앱이 켜지기 전에 스피커가 얼마나 오래 무음이었는지 알 수 없으므로,
     /// 시작하자마자 유지음을 한 번 내서 스피커의 대기 타이머를 확실히 초기화한다.
-    /// 다른 앱이 이미 소리를 내고 있으면 스피커에 신호가 가고 있으므로 건너뛴다.
     public func playStartupTone() {
         guard settings.isEnabled, !isPlayingKeepAlive else { return }
         guard case .countingDown = status, let target = resolvedTargetDevice else { return }
@@ -153,9 +152,11 @@ public final class KeepAliveCoordinator {
     }
 
     public func refreshDevices() {
-        availableDevices = audioMonitor.listOutputDevices()
-        defaultDevice = audioMonitor.defaultOutputDevice()
-        resolvedTargetDevice = resolveTargetDevice()
+        let devices = audioMonitor.listOutputDevices()
+        if devices != availableDevices { availableDevices = devices }
+        let systemDefault = audioMonitor.defaultOutputDevice()
+        if systemDefault != defaultDevice { defaultDevice = systemDefault }
+        updateResolvedTarget()
 
         if let uid = settings.selectedDeviceUID,
            let matched = availableDevices.first(where: { $0.uid == uid }),
@@ -237,16 +238,16 @@ public final class KeepAliveCoordinator {
         guard settings.isEnabled else {
             silenceStartDate = nil
             wasOtherAudioPlaying = false
-            status = .disabled
+            setStatus(.disabled)
             return
         }
 
         if isPlayingKeepAlive {
-            status = .playingKeepAlive
+            setStatus(.playingKeepAlive)
             return
         }
 
-        resolvedTargetDevice = resolveTargetDevice()
+        updateResolvedTarget()
         guard let target = resolvedTargetDevice else {
             let missingName = settings.selectedDeviceLastKnownName ?? "선택된 오디오 장치"
             if !isDeviceUnavailable {
@@ -254,13 +255,13 @@ public final class KeepAliveCoordinator {
                 var message = "대상 장치 연결 끊김: \(missingName)"
                 if let lastAudibleDate {
                     let gap = Int(now.timeIntervalSince(lastAudibleDate))
-                    message += " — 마지막 소리 이후 \(TimeFormatting.formatIntervalKorean(gap)) (스피커 대기 진입 추정)"
+                    message += " — 마지막 유지음 이후 \(TimeFormatting.formatIntervalKorean(gap)) (스피커 대기 진입 추정)"
                 }
                 appendLog(message, kind: .error)
             }
             silenceStartDate = nil
             wasOtherAudioPlaying = false
-            status = .deviceUnavailable(deviceName: missingName)
+            setStatus(.deviceUnavailable(deviceName: missingName))
             return
         }
 
@@ -277,9 +278,20 @@ public final class KeepAliveCoordinator {
             wasOtherAudioPlaying = false
         }
 
+        // 다른 앱 재생은 기록만 하고 타이머는 건드리지 않는다.
+        // 앱이 장치를 돌리면서 무음(0)만 흘려보내도 CoreAudio 는 '동작 중'으로 알려 주므로
+        // 재생 감지만 믿고 타이머를 리셋하면 스피커가 실제로는 아무 소리도 받지 못한 채 대기에 들어간다.
+        // 유지음은 들리지 않으므로 다른 소리와 겹쳐도 문제가 없다.
+        if silenceStartDate == nil {
+            silenceStartDate = now
+        }
+
+        let interval = TimeInterval(settings.clampedIntervalSeconds)
+        let elapsed = max(0, now.timeIntervalSince(silenceStartDate ?? now))
+        let remaining = max(0, interval - elapsed)
+
         let activeApps = audioMonitor.activeOutputApps(on: target.id, excludingPID: currentPID)
         if activeApps.isEmpty {
-            // 출력 스트림만 열고 장치는 돌리지 않는 앱(음소거 영상 등)은 재생으로 보지 않는다
             let silentApps = audioMonitor.silentStreamApps(on: target.id, excludingPID: currentPID)
             if !silentApps.isEmpty && silentApps != silentStreamAppsLogged {
                 appendLog(
@@ -289,41 +301,39 @@ public final class KeepAliveCoordinator {
             }
             silentStreamAppsLogged = silentApps
         }
-        if !activeApps.isEmpty {
-            lastAudibleDate = now
-            if !wasOtherAudioPlaying {
-                appendLog("재생 감지 (\(activeApps.joined(separator: ", "))) — 타이머 리셋", kind: .audioDetected)
-            }
-            wasOtherAudioPlaying = true
-            silenceStartDate = nil
-            status = .otherAudioPlaying(appNames: activeApps)
-            return
-        }
-
-        if wasOtherAudioPlaying {
-            wasOtherAudioPlaying = false
-            silenceStartDate = now
-            lastAudibleDate = now
+        if !activeApps.isEmpty && !wasOtherAudioPlaying {
             appendLog(
-                "음성 출력 중단 — \(TimeFormatting.formatIntervalKorean(settings.clampedIntervalSeconds)) 카운트다운 시작",
+                "재생 감지 (\(activeApps.joined(separator: ", "))) — 타이머 유지, 다음 유지음까지 \(TimeFormatting.formatIntervalKorean(Int(remaining.rounded(.up))))",
+                kind: .audioDetected
+            )
+        } else if activeApps.isEmpty && wasOtherAudioPlaying {
+            appendLog(
+                "재생 끝남 — 다음 유지음까지 \(TimeFormatting.formatIntervalKorean(Int(remaining.rounded(.up))))",
                 kind: .silenceStarted
             )
-        } else if silenceStartDate == nil {
-            silenceStartDate = now
         }
-
-        let interval = TimeInterval(settings.clampedIntervalSeconds)
-        let elapsed = max(0, now.timeIntervalSince(silenceStartDate ?? now))
-        let remaining = max(0, interval - elapsed)
+        wasOtherAudioPlaying = !activeApps.isEmpty
 
         if remaining <= 0 {
             triggerKeepAlivePlayback(on: target, reason: .scheduled)
         } else {
-            status = .countingDown(remainingSeconds: remaining, totalSeconds: interval)
+            // 화면은 초 단위로만 보이므로 소수점을 버려 1초에 한 번만 바뀌게 한다
+            setStatus(.countingDown(remainingSeconds: remaining.rounded(.up), totalSeconds: interval))
         }
     }
 
     // MARK: - Private Helpers
+
+    /// @Observable 은 같은 값을 다시 넣어도 화면을 다시 그린다. 1초마다 도는 점검이
+    /// 메뉴 막대와 창을 매번 다시 그리지 않도록 값이 바뀔 때만 넣는다.
+    private func setStatus(_ newStatus: MonitorStatus) {
+        if status != newStatus { status = newStatus }
+    }
+
+    private func updateResolvedTarget() {
+        let target = resolveTargetDevice()
+        if target != resolvedTargetDevice { resolvedTargetDevice = target }
+    }
 
     private func resolveTargetDevice() -> AudioDeviceInfo? {
         if let uid = settings.selectedDeviceUID {
@@ -349,7 +359,7 @@ public final class KeepAliveCoordinator {
     private func triggerKeepAlivePlayback(on device: AudioDeviceInfo, reason: PlaybackReason) {
         guard !isPlayingKeepAlive else { return }
         isPlayingKeepAlive = true
-        status = .playingKeepAlive
+        setStatus(.playingKeepAlive)
 
         let waveform = settings.waveform
         let customFreq = settings.customFrequencyHz
@@ -373,7 +383,6 @@ public final class KeepAliveCoordinator {
                     self.lastAudibleDate = self.nowProvider()
                     self.totalPlayedCount += 1
                     self.silenceStartDate = self.nowProvider()
-                    self.wasOtherAudioPlaying = false
                     let prefix = reason.logPrefix
                     let freqText: String
                     if waveform == .customFrequency {
@@ -415,7 +424,7 @@ public final class KeepAliveCoordinator {
         if settings.isEnabled {
             if activityToken == nil {
                 activityToken = ProcessInfo.processInfo.beginActivity(
-                    options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                    options: [.userInitiatedAllowingIdleSystemSleep],
                     reason: "Monitor speaker audio output and prevent auto-standby"
                 )
             }
