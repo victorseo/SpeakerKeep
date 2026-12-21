@@ -70,6 +70,15 @@ private final class MockTonePlayer: KeepAliveTonePlaying, @unchecked Sendable {
     }
 }
 
+private final class MockVolumeControl: SystemVolumeControlling {
+    var level: Float = 0.5
+    var muted = false
+    func volume() -> Float { level }
+    func setVolume(_ volume: Float) { level = volume }
+    func isMuted() -> Bool { muted }
+    func setMuted(_ muted: Bool) { self.muted = muted }
+}
+
 private final class ClockBox {
     var now: Date
     init(_ now: Date) { self.now = now }
@@ -350,5 +359,46 @@ struct SpeakerKeepTests {
         coordinator.playStartupTone()
         try await Task.sleep(nanoseconds: 50_000_000)
         #expect(player.calls.count == 1)
+    }
+
+    @MainActor
+    @Test("Volume step adjusts by the chosen percent, mutes at zero, and unmutes on step up")
+    func testVolumeStep() {
+        let suiteName = "SpeakerKeepTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let control = MockVolumeControl()
+        control.level = 0.05
+        let volume = VolumeStepController(
+            volumeControl: control,
+            userDefaults: defaults,
+            permissionChecker: { _ in false },
+            autoStart: false
+        )
+        #expect(volume.stepPercent == 2.0)
+        var shown: [(Float, Bool)] = []
+        volume.onVolumeChanged = { shown.append(($0, $1)) }
+
+        volume.stepDown()
+        #expect(abs(control.level - 0.03) < 0.0001)
+        volume.stepPercent = 5
+        volume.stepDown()
+        #expect(control.level == 0)
+        #expect(control.muted)
+        #expect(volume.isMuted)
+
+        volume.stepUp()
+        #expect(abs(control.level - 0.05) < 0.0001)
+        #expect(!control.muted)
+        #expect(shown.count == 3)
+
+        volume.toggleMute()
+        #expect(control.muted)
+        #expect(defaults.double(forKey: VolumeStepController.stepKey) == 5)
+
+        volume.stepPercent = 100
+        #expect(volume.stepPercent == 25)
+        #expect(VolumeStepMath.next(current: 0.99, delta: 0.05).volume == 1)
     }
 }

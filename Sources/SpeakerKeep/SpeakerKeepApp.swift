@@ -5,15 +5,21 @@ import SwiftUI
 @main
 struct SpeakerKeepApp: App {
     @State private var coordinator = KeepAliveCoordinator()
+    @State private var volume: VolumeStepController
 
     init() {
         // Ensure menu-bar-only accessory behavior even if launched directly as binary
         NSApplication.shared.setActivationPolicy(.accessory)
+        let volume = VolumeStepController()
+        volume.onVolumeChanged = { level, muted in
+            VolumeHUDController.shared.show(volume: level, isMuted: muted)
+        }
+        _volume = State(initialValue: volume)
     }
 
     var body: some Scene {
         MenuBarExtra {
-            MenuBarPopoverView(coordinator: coordinator)
+            MenuBarPopoverView(coordinator: coordinator, volume: volume)
         } label: {
             MenuBarLabelView(coordinator: coordinator)
         }

@@ -4,10 +4,12 @@ import SwiftUI
 
 struct MenuBarPopoverView: View {
     @Bindable var coordinator: KeepAliveCoordinator
+    @Bindable var volume: VolumeStepController
     @State private var selectedTab: PopoverTab = .monitor
 
     enum PopoverTab: String, CaseIterable, Identifiable {
         case monitor = "모니터링"
+        case volume = "볼륨"
         case settings = "설정"
         case logs = "로그"
 
@@ -33,6 +35,8 @@ struct MenuBarPopoverView: View {
                 switch selectedTab {
                 case .monitor:
                     monitorTab
+                case .volume:
+                    volumeTab
                 case .settings:
                     settingsTab
                 case .logs:
@@ -439,6 +443,136 @@ struct MenuBarPopoverView: View {
             }
         }
         .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
+    }
+
+    // MARK: - Tab: Volume (VolumeStep 에서 옮김)
+
+    private var volumeTab: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                volumeLevelCard
+                volumeStepCard
+                mediaKeyCard
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+        }
+        .onAppear { volume.refresh() }
+    }
+
+    private var volumeLevelCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("현재 볼륨 (시스템 기본 출력 장치)", systemImage: "speaker.wave.2")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(volume.isMuted ? "음소거" : "\(Int(round(volume.currentVolume * 100)))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 10) {
+                Button {
+                    volume.toggleMute()
+                } label: {
+                    Image(systemName: volume.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .frame(width: 24)
+                }
+                .buttonStyle(.borderless)
+                .help(volume.isMuted ? "음소거 해제" : "음소거")
+
+                Slider(
+                    value: Binding(
+                        get: { Double(volume.currentVolume) },
+                        set: { volume.setVolumeDirect(Float($0)) }
+                    ),
+                    in: 0...1
+                )
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
+    }
+
+    private var volumeStepCard: some View {
+        let stepText = String(format: "%.2g%%", volume.stepPercent)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("볼륨 키 한 번에 바뀌는 양", systemImage: "plusminus")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(stepText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            Slider(value: $volume.stepPercent, in: 1...25, step: 0.5)
+
+            HStack(spacing: 6) {
+                ForEach(VolumeStepController.presets, id: \.self) { preset in
+                    Button {
+                        volume.stepPercent = preset
+                    } label: {
+                        Text(String(format: "%.2g%%", preset))
+                            .font(.caption2)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(abs(volume.stepPercent - preset) < 0.01 ? .accentColor : .secondary)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    volume.stepDown()
+                } label: {
+                    Label("-\(stepText)", systemImage: "minus").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    volume.stepUp()
+                } label: {
+                    Label("+\(stepText)", systemImage: "plus").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
+    }
+
+    private var mediaKeyCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("키보드 볼륨 키를 위 단계로 조절", isOn: $volume.mediaKeysEnabled)
+                .font(.caption)
+
+            if volume.mediaKeysEnabled {
+                if !volume.hasAccessibility {
+                    Label("볼륨 키를 쓰려면 손쉬운 사용 권한이 필요합니다", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                    Button("손쉬운 사용 권한 요청") {
+                        volume.requestAccessibilityPermission()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else if volume.isTapActive {
+                    Label("볼륨 키 동작 중", systemImage: "checkmark.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.green)
+                } else {
+                    Label("권한은 있지만 볼륨 키를 가로채지 못했습니다. 앱을 다시 켜 주세요", systemImage: "exclamationmark.circle")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
     }
 
